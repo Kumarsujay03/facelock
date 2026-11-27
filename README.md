@@ -22,6 +22,19 @@ and password keep working at the same time; whichever succeeds first wins.
 > and GNOME 46–49 should work but are untested. Reports are very welcome; see
 > [Problems and reports](#problems-and-reports).
 
+## Numbers
+
+Not measured yet. These will be measured in February 2027 on the
+development laptop (i5-1240P, built-in 720p webcam) and published here with
+the script and raw counts, so they can be reproduced.
+
+| Metric | Result | How it will be measured |
+|:--|:--|:--|
+| False accept rate | TBD | other people's faces, including a look-alike relative, against one enrolled user |
+| False reject rate | TBD | the enrolled user over many real unlocks in different light |
+| Time to unlock | TBD | from screen wake to unlock, median and 95th percentile |
+| Photo check | TBD | printed photos and phone/laptop screens shown to the camera, rejected vs. let through |
+
 ## Requirements
 
 - GNOME Shell with GDM (the GNOME login screen), on a systemd distribution:
