@@ -1,0 +1,35 @@
+#!/bin/sh
+# Restart the camera relay (v4l2-relayd, Intel IPU6/IPU7 laptops) while no
+# app is using the camera, to give back the memory it keeps.
+#
+# A fresh relay holds ~25 MB; every time the camera is used it keeps another
+# ~120 MB, up to ~650 MB, and never frees it. A fresh relay starts the camera
+# just as fast (first frame ~0.5 s), so restarting it while nothing reads the
+# camera costs nothing. facelockd starts this (facelock-relay-refresh.service)
+# after it frees the face models, i.e. while you work at the unlocked desktop.
+#
+# Exit 0: restarted, or nothing to do. Exit 75: the camera is in use (try
+# again later).
+MIN_KB=${MIN_KB:-153600}   # leave a relay under 150 MB alone
+status=0
+for unit in $(systemctl list-units 'v4l2-relayd@*.service' --state=active --plain --no-legend 2>/dev/null |
+              awk '{print $1}'); do
+    pid=$(systemctl show "$unit" -p MainPID --value)
+    [ -n "$pid" ] && [ "$pid" != 0 ] || continue
+    rss=$(awk '/^VmRSS:/ {print $2}' "/proc/$pid/status" 2>/dev/null)
+    [ -n "$rss" ] && [ "$rss" -ge "$MIN_KB" ] || continue
+    # the loopback device the relay writes to (v4l2sink ... device=/dev/videoN)
+    dev=$(tr '\0' '\n' < "/proc/$pid/cmdline" | sed -n 's/.*device=\(\/dev\/video[0-9]*\).*/\1/p' | head -1)
+    [ -n "$dev" ] || continue
+    # every process with it open, except the relay itself (one find: a
+    # readlink per open file took 17 s of CPU)
+    busy=$(find /proc/[0-9]*/fd -maxdepth 1 -lname "$dev" 2>/dev/null |
+           cut -d/ -f3 | grep -vx "$pid" | head -1)
+    if [ -n "$busy" ]; then
+        echo "$unit: $dev is in use (pid $busy, $(cat /proc/$busy/comm 2>/dev/null)); not restarted"
+        status=75
+        continue
+    fi
+    systemctl restart "$unit" && echo "$unit restarted: it held $((rss / 1024)) MB"
+done
+exit $status

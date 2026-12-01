@@ -2,6 +2,7 @@
 import os
 import sys
 import tempfile
+import types
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -674,6 +675,469 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(cfg.strong_frames, 5)  # bad value keeps the default
         self.assertFalse(hasattr(cfg, "threshold"))  # 1.0.x key is ignored
         self.assertEqual(cfg.liveness, "observe")
+
+
+class FingerprintLearningTests(unittest.TestCase):
+    """1.5.0: the face seen just before a fingerprint unlock is a candidate;
+    3 agreeing candidates from separate sittings are learned. Scores are
+    real: the owner's failing scan on 2026-11-04 10:35 (AuraFace
+    0.58-0.64 against a 0.679 bar, nothing learned for days on 1.4.0) and
+    the look-alike brother's recorded frames."""
+
+    OWNER_NOV4 = [0.627, 0.644, 0.638, 0.626, 0.581, 0.638]
+
+    def setUp(self):
+        from facelock import confirm
+        self.confirm = confirm
+        self.cfg = config.Config()
+        self.owner = unit_dim(1, 40, 512)[0]
+        self.brother = toward(self.owner, unit_dim(1, 41, 512)[0], 0.55)
+        self.noise = unit_dim(64, 42, 512)
+        self.user = f"fp{self.id().rsplit('.', 1)[-1][-20:]}".replace("_", "")
+        store.save_enrolment(self.user, unit(8, 43), {}, strong=unit_dim(8, 43, 512))
+
+    def frames(self, person, strong, sface=0.66, live=0.99, t0=100.0, step=0.15, other=False):
+        out = []
+        off = 0 if person is self.owner else 32
+        for i, s in enumerate(strong):
+            v = toward(person, self.noise[off + i % 32], 0.93)
+            out.append(dict(t=t0 + i * step, sface=sface, strong=s, vec=unit(1, 50 + i)[0],
+                            strong_vec=v, live=live, other=other))
+        return out
+
+    def candidate(self, person=None, strong=None, **kw):
+        f = self.frames(self.owner if person is None else person, strong or self.OWNER_NOV4, **kw)
+        return self.confirm.candidate(f, self.cfg, f[-1]["t"] + 0.2)
+
+    def test_owner_frames_before_the_fingerprint_are_a_candidate(self):
+        sample, why = self.candidate()
+        self.assertIsNone(why)
+        self.assertAlmostEqual(sample["strong"], 0.6325, places=2)
+
+    def test_too_few_frames(self):
+        self.assertIsNone(self.candidate(strong=self.OWNER_NOV4[:3])[0])
+
+    def test_frames_long_before_the_fingerprint_dont_count(self):
+        f = self.frames(self.owner, self.OWNER_NOV4)
+        self.assertIsNone(self.confirm.candidate(f, self.cfg, f[-1]["t"] + 30)[0])
+
+    def test_a_scan_that_timed_out_before_the_password_still_counts(self):
+        # the owner's 2026-11-12 10:24: face timed out, then the unlock came later
+        f = self.frames(self.owner, self.OWNER_NOV4)
+        self.assertIsNotNone(self.confirm.candidate(f, self.cfg, f[-1]["t"] + 15)[0])
+
+    def test_far_from_the_enrolment_is_not_kept(self):
+        # the owner's 2026-11-06 15:40 scan: looking away (AuraFace 0.24-0.33)
+        self.assertIsNone(self.candidate(strong=[0.236, 0.288, 0.298, 0.274, 0.281, 0.325])[0])
+
+    def test_confirm_min_cant_go_below_the_floor(self):
+        self.cfg.confirm_min = 0.2
+        self.assertIsNone(self.candidate(strong=[0.50, 0.52, 0.51, 0.53, 0.50])[0])
+
+    def test_brother_frames_are_not_kept(self):
+        rs = RealScoresTests
+        for seq in (rs.BROTHER, rs.BROTHER_2, rs.BROTHER_GLASSES):
+            for i in range(0, len(seq) - 5):
+                part = seq[i:i + 6]
+                f = self.frames(self.brother, [s for _, s in part])
+                for fr, (w, _) in zip(f, part):
+                    fr["sface"] = w
+                sample, _ = self.confirm.candidate(f, self.cfg, f[-1]["t"])
+                if sample is not None:
+                    # a few glasses windows come close: the sittings rule must stop those
+                    self.assertLess(sample["strong"], 0.60)
+
+    def test_photo_other_and_two_people_are_not_kept(self):
+        self.assertIsNone(self.candidate(live=0.05)[0])
+        self.assertIsNone(self.candidate(other=True)[0])
+        f = self.frames(self.owner, self.OWNER_NOV4[:3]) + self.frames(self.brother, self.OWNER_NOV4[3:], t0=100.45)
+        self.assertIsNone(self.confirm.candidate(f, self.cfg, f[-1]["t"])[0])
+
+    def record(self, person, at):
+        g = store.Gallery(self.user)
+        sample, why = self.candidate(person)
+        self.assertIsNone(why)
+        return self.confirm.record(g, sample, self.cfg, now=at)[:2]
+
+    def test_learned_only_after_three_sittings(self):
+        day = 1_800_000_000.0
+        self.assertEqual(self.record(self.owner, day), (0, 1))
+        self.assertEqual(self.record(self.owner, day + 3600), (0, 2))
+        self.assertEqual(len(store.Gallery(self.user).learned), 0)
+        self.assertEqual(self.record(self.owner, day + 7200), (3, 3))
+        self.assertEqual(len(store.Gallery(self.user).learned_strong), 3)
+        self.assertEqual(self.record(self.owner, day + 9000), (1, 4))
+
+    def test_the_agreement_bar_stays_above_the_brothers_reach(self):
+        # his best 5-frame AuraFace median against the owner's enrolment
+        rs = RealScoresTests
+        reach = max(float(np.median([s for _, s in seq[i:i + 5]]))
+                    for seq in (rs.BROTHER, rs.BROTHER_2, rs.BROTHER_GLASSES) for i in range(len(seq) - 4))
+        self.assertGreaterEqual(self.confirm.CONFIRM_AGREE - reach, 0.03)
+
+    def test_one_sitting_is_not_enough(self):
+        day = 1_800_000_000.0
+        for k in range(5):
+            self.assertEqual(self.record(self.owner, day + k * 120)[0], 0)
+        self.assertEqual(len(store.Gallery(self.user).learned), 0)
+
+    def test_brother_in_front_twice_is_never_learned_with_the_owner(self):
+        day = 1_800_000_000.0
+        self.record(self.owner, day)
+        self.record(self.brother, day + 3600)
+        self.assertEqual(self.record(self.owner, day + 7200), (0, 2))
+        self.assertEqual(self.record(self.brother, day + 10800), (0, 2))
+        self.assertEqual(len(store.Gallery(self.user).learned), 0)
+
+    def test_candidates_expire(self):
+        day = 1_800_000_000.0
+        self.record(self.owner, day)
+        self.record(self.owner, day + 3600)
+        self.assertEqual(self.record(self.owner, day + 30 * 86400), (0, 1))
+
+    def test_an_added_other_is_never_learned(self):
+        day = 1_800_000_000.0
+        g = store.Gallery(self.user)
+        g.add_others(unit(1, 60), self.brother[None, :])
+        for k in range(3):
+            self.assertEqual(self.record(self.brother, day + k * 3600), (0, 0))
+
+    def test_forget_and_reenrol_drop_everything_learned(self):
+        day = 1_800_000_000.0
+        for k in range(3):
+            self.record(self.owner, day + k * 3600)
+        self.assertEqual(store.forget_learned(self.user), 3)
+        self.assertEqual(len(store.Gallery(self.user).learned), 0)
+        self.assertEqual(store.load_confirmations(self.user)[2], [])
+        for k in range(2):
+            self.record(self.owner, day + k * 3600)
+        store.save_enrolment(self.user, unit(8, 44), {}, strong=unit_dim(8, 44, 512))
+        self.assertEqual(store.load_confirmations(self.user)[2], [])
+
+    def daemon(self, frames):
+        import threading
+        from facelock import daemon
+        d = daemon.Daemon.__new__(daemon.Daemon)
+        d.lockouts = daemon.Lockouts(start_watcher=False)
+        d.camera_lock = threading.Lock()
+        d.recent = {self.user: frames}
+        return d
+
+    def test_daemon_keeps_a_candidate_and_ends_the_pause(self):
+        import time
+        f = self.frames(self.owner, self.OWNER_NOV4, t0=time.monotonic() - 1.5)
+        d = self.daemon(f)
+        d.lockouts.add(self.user, 3, self.cfg)
+        d._confirm(self.user, "gdm-fingerprint", time.monotonic())
+        self.assertEqual(len(store.load_confirmations(self.user)[2]), 1)
+        self.assertEqual(d.lockouts.state(self.user, self.cfg), (0, None))
+
+    def test_daemon_ignores_other_services(self):
+        import time
+        f = self.frames(self.owner, self.OWNER_NOV4, t0=time.monotonic() - 1.5)
+        for service in ("gdm-face", "sudo", "login", "polkit-1", ""):
+            self.daemon(f)._confirm(self.user, service, time.monotonic())
+        self.assertEqual(store.load_confirmations(self.user)[2], [])
+
+    def test_daemon_takes_password_unlocks(self):
+        import time
+        f = self.frames(self.owner, self.OWNER_NOV4, t0=time.monotonic() - 9)
+        self.daemon(f)._confirm(self.user, "gdm-password", time.monotonic())
+        entries = store.load_confirmations(self.user)[2]
+        self.assertEqual([e["source"] for e in entries], ["password"])
+
+    def test_confirm_by_setting(self):
+        self.cfg.confirm_by = "fingerprint"
+        self.assertEqual(self.confirm.sources_wanted(self.cfg), {"fingerprint"})
+        self.cfg.confirm_by = "password,face  bogus"
+        self.assertEqual(self.confirm.sources_wanted(self.cfg), {"password", "face"})
+        self.cfg.learn_from_unlocks = False
+        self.assertEqual(self.confirm.sources_wanted(self.cfg), set())
+
+    def record_as(self, person, at, source):
+        g = store.Gallery(self.user)
+        sample, why = self.candidate(person)
+        self.assertIsNone(why)
+        return self.confirm.record(g, sample, self.cfg, now=at, source=source)[:2]
+
+    def test_face_unlocks_alone_never_teach(self):
+        day = 1_800_000_000.0
+        for k in range(5):
+            self.assertEqual(self.record_as(self.owner, day + k * 3600, "face")[0], 0)
+        self.assertEqual(len(store.Gallery(self.user).learned), 0)
+
+    def test_face_unlocks_count_once_a_password_agrees(self):
+        day = 1_800_000_000.0
+        self.record_as(self.owner, day, "face")
+        self.record_as(self.owner, day + 3600, "face")
+        self.assertEqual(self.record_as(self.owner, day + 7200, "password"), (3, 3))
+
+    def test_a_look_alikes_face_unlocks_dont_join_the_owners_password(self):
+        # he can get in by face; that must not teach facelock his face
+        day = 1_800_000_000.0
+        for k in range(4):
+            self.record_as(self.brother, day + k * 3600, "face")
+        self.assertEqual(self.record_as(self.owner, day + 5 * 3600, "password"), (0, 1))
+        self.assertEqual(len(store.Gallery(self.user).learned), 0)
+
+    # the 2026-11-12..19 logs (1.5.0 on the laptop)
+
+    def test_a_face_unlock_and_a_fingerprint_together_count_once(self):
+        # 2026-11-17 19:43: both kept the same frames, then both were learned
+        day = 1_800_000_000.0
+        self.record_as(self.owner, day, "fingerprint")
+        self.record_as(self.owner, day + 3600, "fingerprint")
+        self.assertEqual(self.record_as(self.owner, day + 7200, "face"), (3, 3))
+        self.assertEqual(self.record_as(self.owner, day + 7202, "fingerprint"), (0, 1))
+        self.assertEqual(len(store.Gallery(self.user).learned), 3)
+        entries = store.load_confirmations(self.user)[2]
+        self.assertEqual([e["source"] for e in entries], ["fingerprint"] * 3)
+
+    def test_one_candidate_per_sitting_keeps_the_proof(self):
+        day = 1_800_000_000.0
+        self.record_as(self.owner, day, "password")
+        self.record_as(self.owner, day + 300, "face")
+        entries = store.load_confirmations(self.user)[2]
+        self.assertEqual([(e["at"], e["source"]) for e in entries], [(day + 300, "password")])
+
+    def test_a_face_unlock_by_someone_else_doesnt_take_the_fingerprints_proof(self):
+        day = 1_800_000_000.0
+        self.record_as(self.owner, day, "fingerprint")
+        self.assertEqual(self.record_as(self.brother, day + 60, "face"), (0, 0))
+        entries = store.load_confirmations(self.user)[2]
+        self.assertEqual([e["source"] for e in entries], ["fingerprint"])
+
+    def test_a_turning_head_doesnt_throw_the_frames_away(self):
+        # 2026-11-15: a face unlock's own frames were refused as "frames
+        # disagree" because two of ten were taken mid-turn
+        f = self.frames(self.owner, self.OWNER_NOV4 + [0.61, 0.62, 0.30, 0.28])
+        away = unit_dim(2, 77, 512)
+        for fr, v in zip(f[-2:], away):
+            fr["strong_vec"] = v
+        sample, why = self.confirm.candidate(f, self.cfg, f[-1]["t"])
+        self.assertIsNone(why)
+        self.assertEqual(sample["frames"], 8)
+        self.assertGreater(sample["strong"], 0.60)
+
+    def test_two_people_taking_turns_are_still_refused(self):
+        f = (self.frames(self.owner, self.OWNER_NOV4[:4])
+             + self.frames(self.brother, self.OWNER_NOV4[:4], t0=100.6))
+        sample, why = self.confirm.candidate(f, self.cfg, f[-1]["t"])
+        self.assertIsNone(sample)
+        self.assertIn("disagree", why)
+
+
+class LidTests(unittest.TestCase):
+    """1.5.0: scans ran with the lid shut (black picture for 10.5 s, the
+    screen lit up for nothing)."""
+
+    def test_lid_state(self):
+        import tempfile
+        from facelock import scan
+        with tempfile.TemporaryDirectory() as root:
+            self.assertFalse(scan.lid_closed(root))
+            os.makedirs(f"{root}/LID0")
+            with open(f"{root}/LID0/state", "w") as f:
+                f.write("state:      open\n")
+            self.assertFalse(scan.lid_closed(root))
+            with open(f"{root}/LID0/state", "w") as f:
+                f.write("state:      closed\n")
+            self.assertTrue(scan.lid_closed(root))
+
+    def test_a_black_picture_never_lights_the_screen_and_ends_early(self):
+        from facelock import scan
+        signals = []
+
+        class Cam:
+            def __init__(self, *a):
+                pass
+
+            def open(self):
+                return self
+
+            def frames(self):
+                for i in range(400):
+                    yield i / 30, np.zeros((480, 640, 3), np.uint8)
+
+            def close(self):
+                pass
+
+        class Engine:
+            spoof = None
+
+            def detect(self, frame):
+                return None
+
+        cfg = config.Config()
+        cfg.antispoof = "off"
+        old = scan.Camera
+        scan.Camera = Cam
+        try:
+            g = types.SimpleNamespace(blink=None)
+            res = scan.run(Engine(), cfg, g, signals.append, lambda: True)
+        finally:
+            scan.Camera = old
+        self.assertNotIn("dark", signals)
+        self.assertFalse(res.dark)
+        self.assertLess(res.elapsed, scan.BLACK_GIVE_UP + 0.1)
+        self.assertEqual(scan.no_face_cause(res, cfg.min_face_px), "the camera picture stayed black")
+
+
+class NoFaceCauseTests(unittest.TestCase):
+    """1.5.0: a friend's log had 60 of 122 scans 'no face found' with no
+    score: say whether the camera saw nothing, a black picture or a face
+    too small (too far away)."""
+
+    def cause(self, **kw):
+        from facelock import scan
+        res = scan.Result(**kw)
+        return scan.no_face_cause(res, 90)
+
+    def test_causes(self):
+        self.assertIsNone(self.cause(frames=200, faces=50, small_faces=10, max_face_px=140))
+        self.assertEqual(self.cause(frames=0), "the camera gave no picture")
+        self.assertEqual(self.cause(frames=240, black_frames=240), "the camera picture stayed black")
+        self.assertEqual(self.cause(frames=240), "no face in view of the camera")
+        self.assertIn("largest 71px, needs 90px (too far away)",
+                      self.cause(frames=240, faces=30, small_faces=30, max_face_px=71))
+        self.assertIn("partly out of the picture",
+                      self.cause(frames=240, faces=30, small_faces=30, edge_faces=20, max_face_px=60))
+
+    def test_stats_show_the_causes(self):
+        import contextlib
+        import io
+        import types
+        from facelock import cli, history
+        history.record("scan", user="noa", result="timeout", best=-1.0, seconds=8.0, frames=240, faces=0,
+                       small_faces=0, edge_faces=0, max_face=None, no_face="no face in view of the camera")
+        history.record("scan", user="noa", result="timeout", best=-1.0, seconds=8.0, frames=240, faces=40,
+                       small_faces=40, edge_faces=0, max_face=70,
+                       no_face="face too small: largest 70px, needs 90px (too far away)")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cli.cmd_stats(types.SimpleNamespace(days=14, last=5))
+        text = out.getvalue()
+        self.assertIn("no face in view of the camera", text)
+        self.assertIn("face too small", text)
+        self.assertIn("no face in view of the camera", history.describe(history.read()[-2]))
+
+
+class ModelMemoryTests(unittest.TestCase):
+    """The face models are loaded only while a scan may come; when they are
+    loaded never changes how a face is checked."""
+
+    def setUp(self):
+        from facelock import daemon
+        self.daemon = daemon
+        self.now = [1000.0]
+        self.desk = [True]
+        self.made = []
+        self.trims = []
+
+        def factory():
+            self.made.append(object())
+            return self.made[-1]
+        self.m = daemon.Models(factory=factory, in_use=lambda: self.desk[0],
+                               trim=lambda: self.trims.append(1), clock=lambda: self.now[0])
+
+    def test_scan_loads_and_reuses(self):
+        e = self.m.acquire()
+        self.m.release()
+        self.assertIs(self.m.acquire(), e)
+        self.m.release()
+        self.assertEqual(len(self.made), 1)
+
+    def test_unloads_only_after_idle_at_unlocked_desktop(self):
+        self.m.acquire()
+        self.m.release()
+        self.now[0] += 179
+        self.assertFalse(self.m.maybe_unload(180))
+        self.now[0] += 2
+        self.desk[0] = False          # lock or login screen: keep them
+        self.assertFalse(self.m.maybe_unload(180))
+        self.desk[0] = True
+        self.assertTrue(self.m.maybe_unload(180))
+        self.assertFalse(self.m.loaded)
+        self.assertEqual(self.trims, [1])
+        self.m.acquire()              # the next scan loads them again
+        self.m.release()
+        self.assertEqual(len(self.made), 2)
+
+    def test_never_unloads_during_a_scan(self):
+        self.m.acquire()
+        self.now[0] += 10_000
+        self.assertFalse(self.m.maybe_unload(180))
+        self.m.release()
+        self.assertFalse(self.m.maybe_unload(180))   # the scan just ended
+        self.now[0] += 181
+        self.assertTrue(self.m.maybe_unload(180))
+
+    def test_zero_keeps_them(self):
+        self.m.acquire()
+        self.m.release()
+        self.now[0] += 10_000
+        self.assertFalse(self.m.maybe_unload(0))
+
+    def test_warm_loads_in_the_background(self):
+        import time
+        self.m.warm("test")
+        for _ in range(200):
+            if self.m.loaded:
+                break
+            time.sleep(0.01)
+        self.assertTrue(self.m.loaded)
+        self.m.warm("again")
+        time.sleep(0.05)
+        self.assertEqual(len(self.made), 1)
+
+    def test_config_floor(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False) as f:
+            f.write("[memory]\nunload_after = 5\n")
+        self.assertEqual(config.load(f.name).unload_after, 30.0)
+        with open(f.name, "w") as g:
+            g.write("[memory]\nunload_after = 0\n")
+        self.assertEqual(config.load(f.name).unload_after, 0)
+        os.unlink(f.name)
+        self.assertEqual(config.load("/nonexistent").unload_after, 60.0)
+
+    def watch(self, rounds, refresh_results, loaded=True):
+        d = self.daemon.Daemon.__new__(self.daemon.Daemon)
+        d.models = self.m
+        if loaded:
+            self.m.acquire()
+            self.m.release()
+        calls = []
+
+        def refresh():
+            calls.append(self.now[0])
+            return refresh_results.pop(0)
+
+        def sleep(s):
+            self.now[0] += s
+        real = self.daemon.time.monotonic
+        self.daemon.time.monotonic = lambda: self.now[0]
+        try:
+            d._memory_watch(refresh=refresh, sleep=sleep, rounds=rounds)
+        finally:
+            self.daemon.time.monotonic = real
+        return calls
+
+    def test_relay_refreshed_after_unload_and_retried_while_in_use(self):
+        # 10 s checks until the 60 s unload, then tries every 300 s
+        calls = self.watch(60, [False, True])
+        self.assertFalse(self.m.loaded)
+        self.assertEqual(len(calls), 2)
+        self.assertGreaterEqual(calls[1] - calls[0], 300)
+
+    def test_relay_left_alone_while_locked(self):
+        self.desk[0] = False
+        self.assertEqual(self.watch(30, []), [])
+        self.assertTrue(self.m.loaded)
+
+    def test_scan_settings_untouched(self):
+        # the memory setting is separate from every check
+        c = config.Config()
+        self.assertEqual((c.antispoof, c.strong_accept, c.accept, c.spoof_live), ("require", 0.62, 0.58, 0.50))
 
 
 if __name__ == "__main__":

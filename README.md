@@ -101,6 +101,7 @@ facelock status           version, camera, service, enrolled users
 sudo facelock improve     add more of your face (dim light, glasses) without starting over
 sudo facelock add-other   capture someone who must NOT unlock (a look-alike relative)
 sudo facelock clear-others   forget those faces
+sudo facelock forget-learned forget what it learned (if it ever let someone else in)
 sudo facelock keyring     check that a face login also unlocks your keyring
 sudo facelock calibrate   redo the blink calibration
 sudo facelock remove      delete your face data
@@ -141,6 +142,30 @@ there) and apply from the next scan.
   with glasses or in dim light) it shows the score and asks first; below
   0.50 it refuses (strangers stay below 0.35). Up to 48 enrolled samples are
   kept, the most varied ones.
+- **From your other unlocks (1.5).** When your look drifts (hair, beard, a
+  new seat), your scores sink below the 0.75 needed above and nothing would
+  be learned again. So each time you unlock with your fingerprint or
+  password (or your face), the face the camera saw becomes a *candidate*,
+  if it is one live person (photo check), not an `add-other` face, and
+  close to your enrolment on both models (AuraFace median 0.55+, SFace
+  0.58+). A face scan up to 20 s before the unlock counts, since typing a
+  password takes longer than the camera stays on.
+  Candidates are learned only once **3 of them, from sittings at least
+  20 minutes apart, all match each other** (AuraFace 0.65+ for every pair;
+  a look-alike brother reached about 0.60) **and one of them came from a
+  fingerprint or password unlock**. Face unlocks alone never teach it, so
+  a look-alike who gets in by face can't make that permanent. Each sitting
+  gives one candidate: a face unlock and a fingerprint at the same moment
+  count once. A few frames taken mid-turn or blurred are left out, as long
+  as most of the frames show one person.
+  The installer adds one line, `-auth optional pam_face.so confirm`, after
+  `auth requisite pam_fprintd.so` in `/etc/pam.d/gdm-fingerprint` and after
+  `@include common-auth` in `/etc/pam.d/gdm-password` (only where a wrong
+  password stops there, as on Debian and Ubuntu). It only tells facelockd
+  the unlock succeeded, always returns PAM_IGNORE and waits at most one
+  second. Choose the sources with `confirm_by`, turn it off with
+  `learn_from_unlocks = false`; `sudo facelock forget-learned` deletes
+  everything learned, and `facelock status` shows the candidates.
 - Learned samples only help a face that is already close to your enrolment,
   and your enrolment samples never change.
 - facelock 1.0.x also learned from "near misses" and from weaker unlocks.
@@ -174,6 +199,18 @@ To require a blink now, set `liveness = blink`.
 
 Laptops with an infrared (Windows Hello) camera could do much better; IR
 cameras aren't used yet.
+
+## Memory
+
+The face models take about 0.66 GB of memory once loaded. facelockd loads
+them when the screen locks or blanks and when the login screen appears
+(about 0.6 s, before you look at the camera), and frees them after a
+minute of no scans while you work at the unlocked desktop, so it idles at
+~55 MB. On Intel IPU6/IPU7 laptops the camera relay (v4l2-relayd) keeps
+~120 MB more after each use of the camera; when the models are freed it is
+restarted too, but only while no app has the camera open. `[memory]` in
+`/etc/facelock/facelock.conf` sets both (`unload_after = 0` keeps the models
+loaded). None of this changes how a face is checked.
 
 ## Keyring
 
@@ -234,6 +271,16 @@ Attach it to a [GitHub issue](https://github.com/Kumarsujay03/facelock/issues).
 Live logs: `journalctl -u facelockd -f`.
 
 ## Troubleshooting
+
+**"No face found" a lot:** `sudo facelock stats` says why. "No face in view
+of the camera" means the laptop's camera can't see you (lid closed or
+tilted with an external monitor, or the screen woke while you weren't
+looking). While the lid is shut facelock doesn't scan at all, and
+`stats` lists those as "skipped, lid closed". "Face too small" means you sit further away than `min_face_px`
+(90 px) allows, or your face is partly out of the picture: sit closer, tilt
+the screen, or lower `min_face_px` a little. "Picture stayed black" means the camera
+is covered or not working: the scan gives up after 5 seconds and never
+lights the screen for it; check that `facelock status` lists the right camera.
 
 **`git clone` or the installer fails with "SSL certificate verification
 failed" / "certificate signer not trusted".** The laptop doesn't trust the

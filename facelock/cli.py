@@ -224,10 +224,13 @@ def cmd_stats(a):
     cfg = config.load()
     for user in store.users():
         g = store.Gallery(user)
-        print(f"  {user}: AuraFace bar {bar_story(g, cfg)}, {len(g.learned)} learned samples")
+        print(f"  {user}: AuraFace bar {bar_story(g, cfg)}, {len(g.learned)} learned samples, "
+              f"{confirm_story(user)}")
     print("\nBy day:")
     days = {}
     for e in scans:
+        if e.get("result") == "lid":
+            continue
         d = days.setdefault(e["at"][:10], [0, 0, 0])
         d[0] += 1
         d[1] += e.get("result") == "matched"
@@ -253,6 +256,22 @@ def print_summary(events):
         print(f"  {key or '?':24} {n}")
     ok = [e for e in scans if e.get("result") == "matched"]
     print(f"  failed tries (a face that didn't match): {sum(e.get('failed', 0) for e in scans)}")
+    timeouts = [e for e in scans if e.get("result") == "timeout"]
+    measured = [e for e in timeouts if "faces" in e]
+    if measured:
+        causes = {}
+        for e in measured:
+            cause = e.get("no_face") or "a face was seen but didn't match in time"
+            if cause.startswith("face too small"):
+                cause = "face too small (too far away, or partly out of the picture)"
+            causes[cause] = causes.get(cause, 0) + 1
+        sizes = sorted(e["max_face"] for e in scans if e.get("max_face"))
+        print(f"  why 'no face found' ({len(measured)} of {len(timeouts)} measured):")
+        for cause, n in sorted(causes.items(), key=lambda c: -c[1]):
+            print(f"    {cause:56} {n}")
+        if sizes:
+            print(f"  largest face per scan: median {sizes[len(sizes) // 2]}px, "
+                  f"smallest {sizes[0]}px (faces under {config.load().min_face_px}px are ignored)")
     if ok:
         times = [e.get("seconds", 0) for e in ok]
         scores = [e.get("best", 0) for e in ok]
@@ -263,6 +282,14 @@ def print_summary(events):
     refused = sum(bool(e.get("other")) for e in scans)
     if refused:
         print(f"  refused because the face was closer to an 'other' person: {refused}")
+    confirms = [e for e in events if e["kind"] == "confirm"]
+    if confirms:
+        kept = [e for e in confirms if e.get("result") != "skipped"]
+        by = {}
+        for e in confirms:
+            by[e.get("source", "fingerprint")] = by.get(e.get("source", "fingerprint"), 0) + 1
+        print(f"  learning from unlocks: {', '.join(f'{n} {k}' for k, n in sorted(by.items()))}; "
+              f"face kept as a candidate: {len(kept)}, samples learned: {sum(e.get('learned', 0) for e in kept)}")
     old = sum(e['kind'] == 'relearn' for e in events)
     if old:
         print(f"  near misses learned by facelock 1.0.x (that data has been discarded): {old}")
@@ -492,6 +519,32 @@ def cmd_keyring(a):
     sys.exit(0 if ok else 1)
 
 
+def confirm_story(user):
+    """'n fingerprint candidates (m learned)'"""
+    _, _, entries = store.load_confirmations(user)
+    learned = sum(bool(e.get("learned")) for e in entries)
+    return f"{len(entries)} candidate{'s' if len(entries) != 1 else ''} from unlocks ({learned} learned)"
+
+
+def confirm_hooked(service):
+    """True if /etc/pam.d/<service> reports unlocks to facelockd."""
+    try:
+        with open(f"/etc/pam.d/{service}") as f:
+            return any(l.split()[:1] in (["auth"], ["-auth"]) and "pam_face.so" in l and "confirm" in l
+                       for l in f)
+    except OSError:
+        return False
+
+
+def cmd_forget_learned(a):
+    """Delete the learned samples and fingerprint candidates; the enrolment stays."""
+    need_root()
+    if not store.Gallery(a.user).enrolled_any:
+        sys.exit(f"{a.user} has no face enrolled.")
+    n = store.forget_learned(a.user)
+    print(f"Forgot {n} learned samples and every fingerprint candidate of {a.user}; the enrolment is kept.")
+
+
 def cmd_status(a):
     from . import __version__, update
     print(f"facelock {__version__}" + (f" (update available: {update.available()}; run: sudo facelock update)"
@@ -508,6 +561,12 @@ def cmd_status(a):
             print(f"Enrolled: {user} ({len(g.enrolled)} samples, {len(g.learned)} learned, "
                   f"{len(g.others)} 'other' samples, blink calibration {g.blink or 'default'})")
             print(f"  AuraFace bar {bar_story(g, cfg)}")
+            from . import confirm
+            wanted = confirm.sources_wanted(cfg)
+            hooks = {"fingerprint": confirm_hooked("gdm-fingerprint"), "password": confirm_hooked("gdm-password"),
+                     "face": True}
+            on = [s if hooks[s] else f"{s} (no PAM hook)" for s in confirm.SOURCES if s in wanted]
+            print(f"  learning from unlocks: {', '.join(on) or 'off'}: {confirm_story(user)}")
     else:
         print("Enrolled users: (run with sudo to see)")
     state = subprocess.run(["systemctl", "is-active", "facelockd"], capture_output=True, text=True).stdout.strip()
@@ -529,6 +588,7 @@ Everyday:
 Family and look-alikes:
   sudo facelock add-other           capture someone who must NOT unlock (they sit, you stay out)
   sudo facelock clear-others        forget those faces
+  sudo facelock forget-learned      forget what it learned (if it ever let someone else in)
 
 Problems:
   sudo facelock report              save a plain-text report (no images, no face data) to send
@@ -555,6 +615,8 @@ COMMANDS = [
     ("add-other", cmd_add_other, "capture someone who must NOT unlock (a look-alike relative)", True,
      "sudo facelock add-other"),
     ("clear-others", cmd_clear_others, "forget the faces added with add-other", True, "sudo facelock clear-others"),
+    ("forget-learned", cmd_forget_learned, "delete learned samples (if face unlock ever let in someone else)",
+     True, "sudo facelock forget-learned"),
     ("calibrate", cmd_calibrate, "redo the blink calibration", True, "sudo facelock calibrate"),
     ("report", cmd_report, "save a plain-text report to send to the developer", False,
      "sudo facelock report -o ~/report.txt"),

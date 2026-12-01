@@ -19,7 +19,7 @@ _lock = threading.Lock()
 
 
 def record(kind, **fields):
-    """Append one event: kind is scan | relearn | error."""
+    """Append one event: kind is scan | confirm | relearn | error."""
     entry = {"at": time.strftime("%Y-%m-%d %H:%M:%S"), "kind": kind, **fields}
     line = json.dumps(entry, separators=(",", ":")) + "\n"
     with _lock:
@@ -69,6 +69,7 @@ OUTCOME = {
     "cancelled": "unlocked another way",
     "stopped": "stopped with Esc",
     "antispoof": "photo check missing",
+    "lid": "skipped, lid closed",
 }
 
 
@@ -76,6 +77,13 @@ def describe(e):
     """One readable line for an event."""
     if e["kind"] == "relearn":
         return f"{e['at']}  {e.get('user', '?'):<10} learned a near miss (score {e.get('best', 0):.2f}) after a fingerprint/password unlock"
+    if e["kind"] == "confirm":
+        who = f"{e['at']}  {e.get('user', '?'):<10} {e.get('source', 'fingerprint')} unlock:"
+        if e.get("result") == "skipped":
+            return f"{who} face not kept ({e.get('why', '?')})"
+        done = (f"{e['learned']} learned" if e.get("learned")
+                else f"{e.get('agreeing', 1)} of 3 agreeing sittings")
+        return f"{who} face kept, AuraFace {e.get('strong', 0):.2f} ({done})"
     if e["kind"] == "error":
         return f"{e['at']}  {e.get('user', '-'):<10} ERROR {e.get('error', '')}"
     outcome = OUTCOME.get(e.get("result"), e.get("result", "?"))
@@ -84,6 +92,10 @@ def describe(e):
              f"score {best:.2f}" if best is not None and best >= 0 else "score  -  ",
              f"AuraFace {e['strong']:.2f}" if e.get("strong") is not None and e["strong"] >= 0 else "AuraFace  - ",
              f"{e.get('seconds', 0):5.2f}s"]
+    if e.get("no_face"):
+        parts.append(e["no_face"])
+    elif e.get("max_face") and e.get("result") != "matched":
+        parts.append(f"face {e['max_face']}px")
     if e.get("failed"):
         parts.append(f"{e['failed']} failed tr{'y' if e['failed'] == 1 else 'ies'}")
     if e.get("dark"):

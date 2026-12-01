@@ -1,0 +1,10 @@
+[Unit]
+Description=Give back the camera relay's memory while no app uses the camera (facelock)
+Documentation=file:///opt/facelock/README.md
+ConditionPathExists=/opt/facelock/bin/facelock-relay-refresh
+
+[Service]
+Type=oneshot
+ExecStart=/opt/facelock/bin/facelock-relay-refresh
+# 75: the camera is in use; facelockd tries again later
+SuccessExitStatus=75

@@ -6,8 +6,11 @@ set -e
 UUID=facelock@kumarsujay03.github.io
 systemctl disable --now facelockd.service facelock-update.timer 2>/dev/null || true
 rm -f /etc/systemd/system/facelockd.service /etc/systemd/system/facelock-update.service \
-    /etc/systemd/system/facelock-update.timer
+    /etc/systemd/system/facelock-update.timer /etc/systemd/system/facelock-relay-refresh.service
 rm -f /etc/pam.d/gdm-face
+for f in /etc/pam.d/gdm-fingerprint /etc/pam.d/gdm-password; do
+    [ -f "$f" ] && sed -i '/pam_face\.so[[:space:]]\+\(confirm\|claim\)/d' "$f"
+done
 if [ -f /usr/share/pam-configs/facelock-keyring ]; then
     pam-auth-update --package --remove facelock-keyring
     rm -f /usr/share/pam-configs/facelock-keyring

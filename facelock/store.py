@@ -7,6 +7,8 @@ enrolled_group.npy                   which capture (group) each enrolled row cam
                                      0 = enrol, 1, 2... = each `facelock improve`;
                                      meta.json "groups" holds each group's bar data
 learned2.npy / learned_strong.npy    added after strong unlocks, capped
+confirm.npy / confirm_strong.npy     candidates from fingerprint unlocks (confirm.py);
+                                     meta.json "confirmations" holds when each was seen
 others.npy / others_strong.npy       people who must NOT unlock (add-other)
 
 SFace rows are 128 numbers, AuraFace ("strong") rows 512. An enrolment from
@@ -181,7 +183,8 @@ def save_enrolment(user, embeddings, meta, strong=None):
     _save(os.path.join(path, "enrolled.npy"), np.asarray(embeddings))
     if strong is not None:
         _save(os.path.join(path, "enrolled_strong.npy"), np.asarray(strong))
-    for name in ("learned.npy", "learned2.npy", "learned_strong.npy"):
+    update_meta(user, confirmations=None)
+    for name in ("learned.npy", "learned2.npy", "learned_strong.npy", "confirm.npy", "confirm_strong.npy"):
         learned = os.path.join(path, name)
         if os.path.exists(learned):
             os.unlink(learned)  # learned data belongs to the old enrolment
@@ -327,6 +330,38 @@ def record_unlock(user, median, group, current_bar, keep=30):
     info.update(unlock_medians=medians[-keep:], unlock_count=count, adapted=bar)
     update_meta(user, groups=groups)
     return bar
+
+
+def load_confirmations(user):
+    """(SFace rows, AuraFace rows, entries) of the fingerprint candidates."""
+    path = _dir(user)
+    weak = _load(os.path.join(path, "confirm.npy"))
+    strong = _load(os.path.join(path, "confirm_strong.npy"), STRONG_DIM)
+    entries = load_meta(user).get("confirmations") or []
+    if not (len(weak) == len(strong) == len(entries)):
+        return weak[:0], strong[:0], []
+    return weak, strong, [dict(e) for e in entries]
+
+
+def save_confirmations(user, weak, strong, entries):
+    path = _dir(user, create=True)
+    _save(os.path.join(path, "confirm.npy"), np.asarray(weak).reshape(-1, SFACE_DIM))
+    _save(os.path.join(path, "confirm_strong.npy"), np.asarray(strong).reshape(-1, STRONG_DIM))
+    update_meta(user, confirmations=entries)
+
+
+def forget_learned(user):
+    """Delete every learned sample and fingerprint candidate (the enrolment
+    and its groups stay). Returns how many learned samples there were."""
+    g = Gallery(user)
+    n = len(g.learned)
+    for name in ("learned2.npy", "learned_strong.npy", "confirm.npy", "confirm_strong.npy"):
+        try:
+            os.unlink(os.path.join(g.dir, name))
+        except FileNotFoundError:
+            pass
+    update_meta(user, confirmations=None)
+    return n
 
 
 def load_meta(user):

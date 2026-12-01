@@ -19,7 +19,7 @@ jobs:
         run: |
           sudo apt-get install -y -q shellcheck >/dev/null
           shellcheck -S warning install.sh uninstall.sh tools/*.sh tests/*.sh \
-            keyring/facelock-keyring-seal keyring/facelock-keyring-seal-job bin/facelock bin/facelockd
+            keyring/facelock-keyring-seal keyring/facelock-keyring-seal-job bin/facelock bin/facelockd bin/facelock-relay-refresh
       - name: Extension (JavaScript syntax, metadata)
         run: |
           node --check --input-type=module < extension/facelock@kumarsujay03.github.io/extension.js

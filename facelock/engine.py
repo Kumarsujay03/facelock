@@ -40,10 +40,9 @@ class Engine:
             os.path.join(model_dir, "face_detection_yunet_2023mar.onnx"), "", (DETECT_W, 360), 0.75, 0.3, 20)
         self.recognizer = cv2.FaceRecognizerSF.create(
             os.path.join(model_dir, "face_recognition_sface_2021dec.onnx"), "")
-        self.strong = cv2.dnn.readNetFromONNX(os.path.join(model_dir, AURAFACE))
-        # the first run is slow (about 0.6 s); do it now, not during an unlock
-        self.strong.setInput(self._blob(np.zeros((112, 112, 3), np.uint8)))
-        self.strong.forward()
+        self.strong = StrongNet(os.path.join(model_dir, AURAFACE))
+        # the first run is slow; do it now, not during an unlock
+        self.strong.run(self._blob(np.zeros((112, 112, 3), np.uint8)))
         self._size = None
         # photo/screen check; None when its models aren't installed (a scan
         # that requires it then refuses)
@@ -83,9 +82,43 @@ class Engine:
     def embed_strong(self, frame, face, crop=None):
         """AuraFace: L2-normalised 512-d features of the aligned face."""
         crop = self.align(frame, face) if crop is None else crop
-        self.strong.setInput(self._blob(crop))
-        vec = self.strong.forward().reshape(-1).astype(np.float32)
+        vec = self.strong.run(self._blob(crop)).reshape(-1).astype(np.float32)
         return vec / (np.linalg.norm(vec) + 1e-9)
+
+
+class StrongNet:
+    """AuraFace, run by ONNX Runtime when it is installed, else by OpenCV.
+
+    Both compute the same features (on 166 real face crops: cosine between
+    the two >= 0.9999999, pairwise similarities within 0.000003), but OpenCV
+    expands this 260 MB network to ~1.45 GB on its first run, ONNX Runtime
+    needs ~0.44 GB and loads it faster."""
+
+    def __init__(self, path):
+        try:
+            import onnxruntime as ort
+        except ImportError:
+            ort = None
+        if ort is not None:
+            # no usage telemetry (facelockd has no network anyway)
+            try:
+                ort.disable_telemetry_events()
+            except AttributeError:
+                pass
+            opts = ort.SessionOptions()
+            opts.log_severity_level = 3
+            self.session = ort.InferenceSession(path, opts, providers=["CPUExecutionProvider"])
+            self.input = self.session.get_inputs()[0].name
+            self.backend = "onnxruntime"
+        else:
+            self.net = cv2.dnn.readNetFromONNX(path)
+            self.backend = "opencv"
+
+    def run(self, blob):
+        if self.backend == "onnxruntime":
+            return self.session.run(None, {self.input: blob})[0]
+        self.net.setInput(blob)
+        return self.net.forward()
 
 
 def top_similarity(vec, gallery, k=None):

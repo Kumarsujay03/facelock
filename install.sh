@@ -13,6 +13,8 @@ set -e
 [ "$(id -u)" = 0 ] || { echo "Run with sudo."; exit 1; }
 HERE=$(dirname "$(readlink -f "$0")")
 USER_NAME=${SUDO_USER:-}
+# run through pkexec (GNOME's password dialog) instead of sudo
+[ -z "$USER_NAME" ] && [ -n "${PKEXEC_UID:-}" ] && USER_NAME=$(id -nu "$PKEXEC_UID" 2>/dev/null || true)
 DEST=/opt/facelock
 UUID=facelock@kumarsujay03.github.io
 VERSION=$(cat "$HERE/VERSION")
@@ -95,7 +97,7 @@ echo "== Service in $DEST"
 install -d -m 755 "$DEST" "$DEST/bin" "$DEST/models" "$DEST/facelock" "$DEST/keyring"
 rm -f "$DEST"/facelock/*.py
 install -m 644 "$HERE"/facelock/*.py "$DEST/facelock/"
-install -m 755 "$HERE/bin/facelock" "$HERE/bin/facelockd" "$DEST/bin/"
+install -m 755 "$HERE/bin/facelock" "$HERE/bin/facelockd" "$HERE/bin/facelock-relay-refresh" "$DEST/bin/"
 install -m 644 "$HERE/requirements.txt" "$HERE/README.md" "$HERE/VERSION" "$DEST/"
 install -m 644 "$HERE/models/SHA256SUMS" "$DEST/models/"
 # the face models: from this folder if present, else from the OpenCV model zoo
@@ -138,7 +140,7 @@ if [ -f "$CONF" ] && ! grep -q '^strong_accept[[:space:]]*=' "$CONF"; then
 fi
 [ -f "$CONF" ] || install -m 644 "$HERE/system/facelock.conf" "$CONF"
 install -m 644 "$HERE/system/facelockd.service" "$HERE/system/facelock-update.service" \
-    "$HERE/system/facelock-update.timer" /etc/systemd/system/
+    "$HERE/system/facelock-update.timer" "$HERE/system/facelock-relay-refresh.service" /etc/systemd/system/
 # scans logged before the history file existed (updates from 0.x)
 "$DEST/bin/facelock" import-log || true
 systemctl daemon-reload
@@ -204,6 +206,43 @@ echo "== /etc/pam.d/gdm-face"
 mv /etc/pam.d/gdm-face.new /etc/pam.d/gdm-face
 chmod 644 /etc/pam.d/gdm-face
 
+echo "== learning from fingerprint and password unlocks"
+# "pam_face.so confirm" only tells facelockd that an unlock succeeded; it
+# always returns PAM_IGNORE. It must sit where only a successful unlock
+# reaches it: right after a requisite pam_fprintd.so, and after Debian's
+# common-auth, which ends a failed password with "requisite pam_deny.so".
+CONFIRM_LINE='-auth   optional        pam_face.so confirm'
+FP_PAM=/etc/pam.d/gdm-fingerprint
+if [ -f "$FP_PAM" ] && grep -q 'pam_face\.so[[:space:]]\+confirm' "$FP_PAM"; then
+    echo "   fingerprint: on (already in $FP_PAM)"
+elif [ -f "$FP_PAM" ] && grep -q '^auth[[:space:]]\+requisite[[:space:]]\+pam_fprintd\.so' "$FP_PAM"; then
+    sed -i "/^auth[[:space:]]\+requisite[[:space:]]\+pam_fprintd\.so/a $CONFIRM_LINE" "$FP_PAM"
+    echo "   fingerprint: on (added to $FP_PAM)"
+else
+    echo "   fingerprint: off (no $FP_PAM with 'auth requisite pam_fprintd.so')"
+fi
+# "pam_face.so claim": when face and fingerprint both succeed in the same
+# moment, GDM opened two sessions ("already logged in"). The first unlock
+# claims it; a fingerprint a moment after a face unlock stands down (gdm-face
+# does the same check itself). It sits right after the confirm line.
+CLAIM_LINE='-auth   requisite       pam_face.so claim'
+if [ -f "$FP_PAM" ] && grep -q 'pam_face\.so[[:space:]]\+claim' "$FP_PAM"; then
+    echo "   one unlock at a time: on (already in $FP_PAM)"
+elif [ -f "$FP_PAM" ] && grep -q 'pam_face\.so[[:space:]]\+confirm' "$FP_PAM"; then
+    sed -i "/pam_face\.so[[:space:]]\+confirm/a $CLAIM_LINE" "$FP_PAM"
+    echo "   one unlock at a time: on (added to $FP_PAM)"
+fi
+PW_PAM=/etc/pam.d/gdm-password
+if [ -f "$PW_PAM" ] && grep -q 'pam_face\.so[[:space:]]\+confirm' "$PW_PAM"; then
+    echo "   password: on (already in $PW_PAM)"
+elif [ -f "$PW_PAM" ] && grep -q '^@include[[:space:]]\+common-auth' "$PW_PAM" &&
+     grep -q '^auth[[:space:]]\+requisite[[:space:]]\+pam_deny\.so' /etc/pam.d/common-auth 2>/dev/null; then
+    sed -i "/^@include[[:space:]]\+common-auth/a $CONFIRM_LINE" "$PW_PAM"
+    echo "   password: on (added to $PW_PAM)"
+else
+    echo "   password: off (this system's password stack isn't Debian's common-auth)"
+fi
+
 echo "== GNOME Shell extension"
 rm -rf "/usr/share/gnome-shell/extensions/$UUID"
 install -d -m 755 /usr/share/gnome-shell/extensions
@@ -257,6 +296,19 @@ fi
 echo
 if [ "$MODE" = update ]; then
     echo "Updated to facelock $VERSION. Log out and back in to load the new extension."
+    if [ -n "$USER_NAME" ]; then
+        # without it in the session, the lock screen never scans (only the
+        # login screen does): say so instead of failing silently
+        BUS="unix:path=/run/user/$(id -u "$USER_NAME")/bus"
+        CURRENT=$(runuser -u "$USER_NAME" -- env DBUS_SESSION_BUS_ADDRESS="$BUS" \
+            gsettings get org.gnome.shell enabled-extensions 2>/dev/null || true)
+        case $CURRENT in
+            *"$UUID"*|"") ;;
+            *) echo "Note: face unlock is off on $USER_NAME's lock screen (the extension is not enabled"
+               echo "      in the session, so only the login screen scans). Turn it on with:"
+               echo "  gnome-extensions enable $UUID" ;;
+        esac
+    fi
     if [ -d /var/lib/facelock ] && ! ls /var/lib/facelock/*/enrolled_strong.npy >/dev/null 2>&1 &&
        ls /var/lib/facelock/*/enrolled.npy >/dev/null 2>&1; then
         echo "Face unlock now checks every face with two models: enrol again before it works:"

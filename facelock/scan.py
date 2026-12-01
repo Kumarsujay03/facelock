@@ -20,6 +20,7 @@ The caller passes `emit(signal)` to report progress to the lock screen
 (signals are sent as "facelock:<signal>" PAM info messages) and `alive()`
 to stop early when the lock screen gives up on the scan.
 """
+import time
 from dataclasses import dataclass, field
 
 import cv2
@@ -55,6 +56,27 @@ class Result:
     scores: list = field(default_factory=list)         # SFace per frame
     strong_scores: list = field(default_factory=list)  # AuraFace per checked frame
     luma: float = None
+    # what the camera saw, for scans that never found a usable face
+    frames: int = 0           # frames read
+    black_frames: int = 0     # with no picture yet (brightness under 2)
+    faces: int = 0            # frames with any face
+    small_faces: int = 0      # ...but smaller than min_face_px
+    edge_faces: int = 0       # ...touching the edge of the picture (partly out of view)
+    max_face_px: int = None   # the largest face seen
+
+
+def no_face_cause(res, min_face_px):
+    """Why a scan found no usable face (None if it found one), in words."""
+    if res.faces > res.small_faces:
+        return None
+    if not res.frames:
+        return "the camera gave no picture"
+    if res.black_frames >= res.frames:
+        return "the camera picture stayed black"
+    if not res.faces:
+        return "no face in view of the camera"
+    where = ", partly out of the picture" if res.edge_faces * 2 >= res.faces else ""
+    return f"face too small: largest {res.max_face_px}px, needs {min_face_px}px (too far away{where})"
 
 
 def frame_score(vec, gallery, cfg):
@@ -149,6 +171,26 @@ def strong_score(vec, gallery, cfg):
 # The lowest AuraFace bar anyone gets, whatever the settings say (they can
 # only raise it). Strangers stayed below 0.35 on LFW; a look-alike brother
 # reached 0.55 in real use.
+BLACK = 2.0           # average brightness under this: no picture at all
+BLACK_GIVE_UP = 5.0   # seconds of nothing but black frames before a scan ends
+                      # (right after boot the picture takes ~1-2 s to start)
+LID_STATE = "/proc/acpi/button/lid"
+
+
+def lid_closed(root=LID_STATE):
+    """True when the laptop lid is shut (the built-in camera sees only the
+    keyboard): ACPI's lid button state, as logind reads it."""
+    import glob
+    for path in glob.glob(f"{root}/*/state"):
+        try:
+            with open(path) as f:
+                if "closed" in f.read():
+                    return True
+        except OSError:
+            pass
+    return False
+
+
 STRONG_FLOOR = 0.62
 # SFace's median bar has a floor too (the brother reached 0.54-0.57 on it)
 SFACE_FLOOR = 0.58
@@ -238,7 +280,12 @@ def decide(window, cfg, bar=None):
 
 
 def run(engine, cfg, gallery, emit=lambda s: None, alive=lambda: True,
-        failures_left=None, verbose=None, trace=None):
+        failures_left=None, verbose=None, trace=None, seen=None):
+    """seen: if a list, every frame checked by both models is appended to it
+    as it happens (time.monotonic(), each model's similarity to the
+    enrolment alone, both vectors, live score, refused as an 'other'), so a
+    fingerprint unlock during the scan can tell what face was there
+    (confirm.py)."""
     res = Result()
     failures_left = cfg.max_failures if failures_left is None else failures_left
     spoof = getattr(engine, "spoof", None) if cfg.antispoof != "off" else None
@@ -280,17 +327,32 @@ def run(engine, cfg, gallery, emit=lambda s: None, alive=lambda: True,
             # started (right after boot the first frames are pure black for a
             # while) and the camera has had cfg.light_after seconds to find
             # and match a face in the room's own light.
-            if lum >= 2.0 or t > 1.5:
+            if lum >= BLACK or t > 1.5:
                 live.append(lum)
                 live_from = t if live_from is None else live_from
+            # a pure black picture (lid closed, a camera cover) is not a dark
+            # room: lighting the screen can't help, so it never lights up
             if (cfg.lowlight and not res.dark and len(live) >= 10
                     and t - live_from >= cfg.light_after
-                    and float(np.median(live[-5:])) < cfg.dark_luma
+                    and BLACK <= float(np.median(live[-5:])) < cfg.dark_luma
                     and res.best < cfg.accept):
                 res.dark = True
                 emit("dark")
                 deadline += 2.5
+            res.frames += 1
+            res.black_frames += lum < BLACK
+            if t >= BLACK_GIVE_UP and res.black_frames >= res.frames:
+                # still no picture: the camera is covered or the lid is shut
+                res.reason = "timeout"
+                break
             face = engine.detect(frame)
+            if face is not None:
+                res.faces += 1
+                res.max_face_px = max(res.max_face_px or 0, int(round(face.size)))
+                x, y, w, h = (float(v) for v in face.box)
+                fh, fw = frame.shape[:2]
+                res.edge_faces += x <= 2 or y <= 2 or x + w >= fw - 2 or y + h >= fh - 2
+                res.small_faces += face.size < cfg.min_face_px
             if face is None or face.size < cfg.min_face_px:
                 # face lost for a while: the attempt ends without counting
                 if attempt_start is not None and last_face is not None and t - last_face > 1.0:
@@ -305,6 +367,7 @@ def run(engine, cfg, gallery, emit=lambda s: None, alive=lambda: True,
             crop = engine.align(frame, face)
             vec = engine.embed(frame, face, crop)
             score, enrolled_score, other = frame_score(vec, gallery, cfg)
+            sface_other = other
             res.other_seen = res.other_seen or other
             res.scores.append(round(score, 3))
             res.best = max(res.best, score)
@@ -320,6 +383,10 @@ def run(engine, cfg, gallery, emit=lambda s: None, alive=lambda: True,
                 if live_p is not None:
                     res.live_scores.append(round(live_p, 3))
                 window.append((score, strong, strong_vec, bar, group, live_p))
+                if seen is not None:
+                    seen.append(dict(t=time.monotonic(), sface=enrolled_score, strong=strong_enrolled,
+                                     vec=vec, strong_vec=strong_vec, live=live_p,
+                                     other=bool(other or sface_other)))
                 if (strong_enrolled >= cfg.learn_strong and enrolled_score >= cfg.learn_from
                         and not other and (res.learn_strong is None
                                            or similarity(strong_vec, gallery.learned_strong)

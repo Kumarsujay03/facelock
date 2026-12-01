@@ -10,11 +10,13 @@ pamdir=$(dirname "$(find /usr/lib /usr/lib64 /lib /lib64 -name pam_unix.so 2>/de
 if [ "$mode" = removed ]; then
     for p in /opt/facelock /etc/pam.d/gdm-face /usr/local/bin/facelock \
              /etc/systemd/system/facelockd.service /etc/systemd/system/facelock-update.timer \
+             /etc/systemd/system/facelock-relay-refresh.service /opt/facelock/bin/facelock-relay-refresh \
              /usr/share/gnome-shell/extensions/facelock@kumarsujay03.github.io \
              /usr/share/pam-configs/facelock-keyring /var/lib/facelock "$pamdir/pam_face.so"; do
         [ ! -e "$p" ] || fail "$p is still there"
     done
     ! grep -rq facelock /etc/pam.d/ 2>/dev/null || fail "/etc/pam.d still mentions facelock"
+    ! grep -rq pam_face /etc/pam.d/ 2>/dev/null || fail "/etc/pam.d still uses pam_face (gdm-fingerprint?)"
     ok "everything removed"
     exit 0
 fi
@@ -31,6 +33,34 @@ ok "sockets: service root-only, stop socket open"
 [ -f "$pamdir/pam_face.so" ] || fail "pam_face.so not installed"
 grep -q '^auth[[:space:]]*requisite[[:space:]]*pam_face.so' /etc/pam.d/gdm-face || fail "gdm-face has no pam_face"
 ok "PAM module and /etc/pam.d/gdm-face"
+if grep -q '^auth[[:space:]]\+requisite[[:space:]]\+pam_fprintd\.so' /etc/pam.d/gdm-fingerprint 2>/dev/null; then
+    [ "$(grep -c 'pam_face\.so[[:space:]]\+confirm' /etc/pam.d/gdm-fingerprint)" = 1 ] ||
+        fail "gdm-fingerprint should have exactly one pam_face.so confirm line"
+    grep -A1 '^auth[[:space:]]\+requisite[[:space:]]\+pam_fprintd\.so' /etc/pam.d/gdm-fingerprint |
+        grep -q 'pam_face\.so[[:space:]]\+confirm' || fail "pam_face.so confirm is not right after pam_fprintd"
+    grep -A1 'pam_face\.so[[:space:]]\+confirm' /etc/pam.d/gdm-fingerprint |
+        grep -q '^-auth[[:space:]]\+requisite[[:space:]]\+pam_face\.so[[:space:]]\+claim' ||
+        fail "pam_face.so claim is not right after the confirm line"
+    [ "$(grep -c 'pam_face\.so[[:space:]]\+claim' /etc/pam.d/gdm-fingerprint)" = 1 ] ||
+        fail "gdm-fingerprint should have exactly one pam_face.so claim line"
+    ok "gdm-fingerprint tells facelockd about fingerprint unlocks"
+fi
+if grep -q '^auth[[:space:]]\+requisite[[:space:]]\+pam_deny\.so' /etc/pam.d/common-auth 2>/dev/null &&
+   grep -q '^@include[[:space:]]\+common-auth' /etc/pam.d/gdm-password 2>/dev/null; then
+    grep -A1 '^@include[[:space:]]\+common-auth' /etc/pam.d/gdm-password |
+        grep -q 'pam_face\.so[[:space:]]\+confirm' || fail "pam_face.so confirm is not right after common-auth"
+    [ "$(grep -c 'pam_face\.so[[:space:]]\+confirm' /etc/pam.d/gdm-password)" = 1 ] ||
+        fail "gdm-password should have exactly one pam_face.so confirm line"
+    ! grep -q 'pam_face\.so[[:space:]]\+confirm' /etc/pam.d/gdm-face || fail "gdm-face copied the confirm line"
+    ok "gdm-password tells facelockd about password unlocks"
+fi
+# a confirm is answered at once, for any user, and changes nothing
+printf 'CONFIRM nobody gdm-fingerprint\n' | timeout 5 python3 -c '
+import socket, sys
+s = socket.socket(socket.AF_UNIX); s.connect("/run/facelock/socket")
+s.sendall(sys.stdin.buffer.read()); sys.exit(0 if s.recv(16).startswith(b"OK") else 1)' ||
+    fail "facelockd did not answer CONFIRM"
+ok "CONFIRM answered"
 for m in face_detection_yunet_2023mar.onnx face_recognition_sface_2021dec.onnx auraface_glintr100.onnx; do
     [ -s "/opt/facelock/models/$m" ] || fail "model $m missing"
 done

@@ -33,6 +33,14 @@ class Config:
     learned_floor: float = 0.50   # learned samples only count for a frame this close to the enrolment
     learn_from: float = 0.68      # ...and this close (SFace) to the enrolment
     max_learned: int = 40
+    # learning from unlocks (confirm.py): the face seen at a fingerprint,
+    # password or face unlock is kept as a candidate; candidates are learned
+    # only once 3 from separate sittings agree with each other, one of them
+    # from a fingerprint or password unlock
+    learn_from_unlocks: bool = True
+    confirm_by: str = "fingerprint, password, face"
+    confirm_min: float = 0.55     # AuraFace median vs the enrolment a candidate needs (confirm.CONFIRM_FLOOR is the floor)
+    confirm_window: float = 20.0  # a face scan up to this many seconds before the unlock counts
     other_margin: float = 0.03    # a face this close to an "other" (facelock add-other) is refused
     # [unlock]
     scan_seconds: float = 8.0     # longest a scan keeps the camera on
@@ -48,6 +56,9 @@ class Config:
     dark_luma: float = 55.0       # mean brightness (0-255) below which the screen lights up
     light_after: float = 1.5      # seconds of trying without the light first
     lowlight: bool = True
+    # [memory]
+    unload_after: float = 60.0    # free the face models after this many idle seconds at an unlocked desktop; 0 = keep them
+    refresh_relay: bool = True    # then restart an idle v4l2-relayd camera relay too (it keeps ~650 MB)
     # [update]
     auto_update: bool = False
 
@@ -57,10 +68,12 @@ class Config:
         # learn_threshold, relearn_*) are ignored: they allowed too weak a match
         "match": ["strong_accept", "strong_frames", "strong_spread", "strong_same_person",
                   "strong_learned_floor", "learn_strong", "accept", "sface_gate", "learned_floor",
-                  "learn_from", "max_learned", "other_margin"],
+                  "learn_from", "max_learned", "other_margin", "learn_from_unlocks", "confirm_by",
+                  "confirm_min", "confirm_window"],
         "unlock": ["scan_seconds", "attempt_seconds", "max_failures", "pause_seconds", "min_face_px"],
         "liveness": ["liveness", "antispoof", "spoof_live"],
         "lowlight": ["dark_luma", "lowlight", "light_after"],
+        "memory": ["unload_after", "refresh_relay"],
         "update": ["auto"],
     }
 
@@ -97,4 +110,8 @@ def load(path=CONFIG_PATH):
         cfg.antispoof = "require"
     # never weaker than a coin toss; a typo can't switch the check off
     cfg.spoof_live = min(max(cfg.spoof_live, 0.30), 0.95)
+    # 0 = never unload; anything else at least 30 s (a lock right after an
+    # unlock shouldn't find them gone)
+    if cfg.unload_after > 0:
+        cfg.unload_after = max(cfg.unload_after, 30.0)
     return cfg

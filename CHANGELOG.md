@@ -1,5 +1,83 @@
 # Changelog
 
+## 1.5.0
+
+- Less memory while you work. facelockd held all its face models (~1.3 GB)
+  all day, and the Intel IPU6 camera relay (v4l2-relayd) grew to ~650 MB
+  and kept it. Now the models are loaded when the screen locks or blanks
+  and at the login screen (the extension sends `WARM` on the control
+  socket; loading takes ~1.1 s, done before you look at the camera, so an
+  unlock stays ~0.5 s), and freed after a minute of no scans at an
+  unlocked desktop (`[memory] unload_after = 60`, 0 keeps them). A scan that
+  finds them freed loads them itself (~1 s slower). Then the camera relay
+  is restarted if no app has the camera open (`refresh_relay`,
+  facelock-relay-refresh.service): a fresh relay holds ~25 MB and gives its
+  first frame in 0.54 s instead of 0.47 s. On the owner's laptop, 3 minutes
+  after login: facelockd 1.3-1.7 GB -> 58 MB, the relay 330-840 MB -> 24 MB.
+- AuraFace runs on ONNX Runtime (onnxruntime 1.32.0, new dependency)
+  instead of OpenCV's dnn module, which expanded the 260 MB network to
+  ~1.45 GB on its first run. Loaded, facelockd now takes ~0.66 GB (peak
+  0.75 GB) instead of 1.5-1.7 GB, and loads in ~0.6 s instead of ~1.2 s;
+  a face frame takes ~90 ms as before. The features are the same: on 166
+  real face crops the two agree to a cosine of 0.9999999 and every pairwise
+  similarity to within 0.000003. YuNet, SFace and the photo check stay on
+  OpenCV. Without onnxruntime it falls back to OpenCV. Matching, the photo
+  check and learning are unchanged.
+- `install.sh --update` says so when the extension is not enabled in your
+  session: then only the login screen scans, and the lock screen never
+  turns the camera on (found on the owner's laptop, where it had been off
+  since at least 29 Nov). It also finds the user when run through pkexec.
+- One unlock at a time. When face and fingerprint both matched within
+  0.1 s at the login screen, GDM opened two sessions and the user was sent
+  back with "already logged in". The first unlock now claims
+  /run/facelock-claim/<user> (flock, boot clock); another service that
+  succeeds within 4 s stands down with a failed auth and a log line saying
+  which one won. gdm-face checks this itself after a match; the installer
+  adds `-auth requisite pam_face.so claim` right after the confirm line in
+  gdm-fingerprint. Password is never held back, and any error lets the
+  unlock through. `pam_face_test --claim DIR USER SERVICE` tests it (300 of
+  300 simultaneous pairs had exactly one winner).
+- Learning from unlocks. On 1.4.0 an owner whose look had drifted scored
+  AuraFace 0.58-0.68 against a 0.679 bar for days: most scans timed out,
+  and nothing was learned, because learning needs 0.75. Now the face seen
+  at each fingerprint, password or face unlock is kept as a candidate (one
+  live person, not an 'other', AuraFace median 0.55+ and SFace 0.58+
+  against the enrolment). A face scan up to 20 s before the unlock counts,
+  because typing a password takes longer than the camera stays on.
+- Candidates are learned only once 3 from sittings at least 20 minutes
+  apart all agree with each other (AuraFace 0.65+ for every pair) and one
+  of them came from a fingerprint or password unlock. So someone in front
+  of the camera while the owner reaches over isn't learned, and a
+  look-alike's own face unlocks can't teach it his face. Candidates expire
+  after 21 days. On the owner's laptop his candidates agreed at 0.66-0.75
+  and the first 3 samples were learned after 4 days.
+- `pam_face.so confirm`: the installer adds it right after `auth requisite
+  pam_fprintd.so` in gdm-fingerprint and right after `@include common-auth`
+  in gdm-password where common-auth ends a failed password with `requisite
+  pam_deny.so` (Debian, Ubuntu); uninstall removes both. It only sends
+  `CONFIRM <user> <service>` to facelockd, always returns PAM_IGNORE and
+  gives up after one second. A fingerprint or password unlock also ends a
+  face unlock pause at once.
+- Why "no face found": every scan now records how many frames it read, how
+  many were black, how many had a face, how many faces were too small
+  (`min_face_px`) or touched the edge of the picture, and the largest face.
+  The log, `stats`, `report` and the history say "no face in view of the
+  camera", "the camera picture stayed black" or "face too small: largest
+  71px, needs 90px (too far away, partly out of the picture)". A friend's
+  log had 60 of 122 scans end that way with no score at all.
+- After a week on the owner's laptop: one candidate per sitting (a face
+  unlock and a fingerprint at the same moment had kept the same frames
+  twice and learned them twice). A sitting keeps its fingerprint or
+  password proof only if its frames agree with the new ones. A few frames
+  of a turning head no longer throw away a candidate ("frames disagree"):
+  the largest group of frames that all match each other is used, if it is
+  most of them. No scan while the lid is shut, and a pure black picture
+  never lights up the screen and ends the scan after 5 s instead of 10.5.
+- `facelock forget-learned` deletes the learned samples and candidates;
+  `status`, `stats` and the log show the candidates and how close each was
+  to the earlier ones. New settings: `learn_from_unlocks`, `confirm_by`
+  (fingerprint, password, face), `confirm_min`, `confirm_window`.
+
 ## 1.4.0
 
 - Photo check: a photo of the owner's face on a phone unlocked 1.3.3 (both

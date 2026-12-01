@@ -72,6 +72,39 @@ const LIGHT_OUT = 700;       // ...and back out, gently
 // wakes right after a face unlock are the unlock itself, not a new wake
 const AFTER_SUCCESS = 3000;
 
+// what counts as input for a wake
+const INPUT_EVENTS = new Set([
+    Clutter.EventType.KEY_PRESS,
+    Clutter.EventType.BUTTON_PRESS,
+    Clutter.EventType.TOUCH_BEGIN,
+    Clutter.EventType.SCROLL,
+    Clutter.EventType.MOTION,
+]);
+
+// One word to facelockd's control socket: STOP ends the running scan; WARM
+// loads the face models now (they are freed while you work at the desktop,
+// and take about a second to load: longer than an unlock).
+function sendControl(word, what) {
+    try {
+        const client = new Gio.SocketClient();
+        client.connect_async(Gio.UnixSocketAddress.new(CONTROL_SOCKET), null, (c, res) => {
+            try {
+                const conn = c.connect_finish(res);
+                conn.get_output_stream().write_all(new TextEncoder().encode(`${word}\n`), null);
+                conn.close(null);
+            } catch (e) {
+                console.error(`facelock: ${what}: ${e}`);
+            }
+        });
+    } catch (e) {
+        console.error(`facelock: ${what}: ${e}`);
+    }
+}
+
+function warmModels() {
+    sendControl('WARM', 'could not ask for the face models');
+}
+
 // shared with the Fingerprint Icon extension (created by whichever loads first)
 function faceBus() {
     globalThis.__facelockBus ??= new EventEmitter();
@@ -440,25 +473,38 @@ class FaceController {
         // the light went out by itself: the icon must know (it draws dark
         // ink on the white light)
         this._light.onTimeout = () => this._show('light', false);
-        this._idle = global.backend.get_core_idle_monitor();
-        this._watchIds = [];
+        // input is timed here, not with Mutter's idle watches: those never
+        // fire while anything inhibits idle (Caffeine, a playing video)
+        this._armedAt = Infinity;
+        this._lastInput = now();
 
         Main.screenShield?.connectObject(
             'locked-changed', () => this._onLockedChanged(),
+            // the screen is blanking (it locks soon after): a scan may come
+            'active-changed', () => {
+                if (Main.screenShield.active)
+                    warmModels();
+            },
             'wake-up-screen', () => {
+                warmModels();
                 // back from a dark screen: the white light may help once more
                 this._litOnce = false;
                 this._onWake('screen woke');
             },
             this);
         global.stage.connectObject('captured-event', (_stage, event) => {
-            if (event.type() === Clutter.EventType.KEY_PRESS &&
+            const type = event.type();
+            if (type === Clutter.EventType.KEY_PRESS &&
                 event.get_key_symbol() === Clutter.KEY_Escape && faceBus().scanning)
                 this._escape();
+            if (INPUT_EVENTS.has(type))
+                this._onInput();
             return Clutter.EVENT_PROPAGATE;
         }, this);
-        if (Main.screenShield?.locked || Main.sessionMode.isGreeter)
+        if (Main.screenShield?.locked || Main.sessionMode.isGreeter) {
+            warmModels();
             this._armAfter(Main.sessionMode.isGreeter ? 0 : LOCK_GRACE);
+        }
     }
 
     get _active() {
@@ -515,55 +561,32 @@ class FaceController {
     _onLockedChanged() {
         if (Main.screenShield.locked) {
             trace('locked');
+            warmModels();
             this._paused = false;
             this._litOnce = false;
             this._armAfter(LOCK_GRACE);
         } else {
             trace('unlocked');
             faceBus().scanning = false;
-            this._clearWatches();
+            this._armedAt = Infinity;
             this._paused = false;
             this._lightOff(true);
             this._badge.vanish();
         }
     }
 
-    _clearWatches() {
-        for (const id of this._watchIds)
-            this._idle.remove_watch(id);
-        this._watchIds = [];
-        if (this._graceId) {
-            GLib.source_remove(this._graceId);
-            this._graceId = 0;
-        }
-    }
-
-    // wait for a moment of no input, then for the next input
+    // input counts as a wake once delay has passed, and only after a
+    // moment of no input
     _armAfter(delay) {
-        this._clearWatches();
-        this._graceId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, Math.max(delay, 1), () => {
-            this._graceId = 0;
-            this._armIdle();
-            return GLib.SOURCE_REMOVE;
-        });
+        this._armedAt = now() + delay;
     }
 
-    _armIdle() {
-        if (!this._active)
-            return;
-        // the idle watch fires every time the session goes quiet, so it is
-        // removed once it has fired: one wake watch at a time
-        const idleId = this._idle.add_idle_watch(IDLE_BEFORE_WAKE, () => {
-            this._idle.remove_watch(idleId);
-            this._watchIds = this._watchIds.filter(id => id !== idleId);
-            const activeId = this._idle.add_user_active_watch(() => {
-                this._watchIds = this._watchIds.filter(id => id !== activeId);
-                this._onWake('input after a pause');
-                this._armIdle();
-            });
-            this._watchIds.push(activeId);
-        });
-        this._watchIds.push(idleId);
+    _onInput() {
+        const t = now();
+        const quiet = t - this._lastInput;
+        this._lastInput = t;
+        if (t >= this._armedAt && quiet >= IDLE_BEFORE_WAKE)
+            this._onWake('input after a pause');
     }
 
     // Esc during a scan: stop it now (camera off), light off, fingerprint
@@ -573,20 +596,7 @@ class FaceController {
         this._escapedAt = now();
         this._wantUntil = 0;
         this._lightOff(true);
-        try {
-            const client = new Gio.SocketClient();
-            client.connect_async(Gio.UnixSocketAddress.new(CONTROL_SOCKET), null, (c, res) => {
-                try {
-                    const conn = c.connect_finish(res);
-                    conn.get_output_stream().write_all(new TextEncoder().encode('STOP\n'), null);
-                    conn.close(null);
-                } catch (e) {
-                    console.error(`facelock: could not stop the scan: ${e}`);
-                }
-            });
-        } catch (e) {
-            console.error(`facelock: could not stop the scan: ${e}`);
-        }
+        sendControl('STOP', 'could not stop the scan');
     }
 
     _onWake(why) {
@@ -738,7 +748,6 @@ class FaceController {
     }
 
     destroy() {
-        this._clearWatches();
         Main.screenShield?.disconnectObject(this);
         global.stage.disconnectObject(this);
         this._light.destroy();
