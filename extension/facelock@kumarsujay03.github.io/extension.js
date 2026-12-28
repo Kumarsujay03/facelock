@@ -469,6 +469,20 @@ class FaceController {
         this._wantUntil = Main.sessionMode.isGreeter ? now() + GREETER_WINDOW : 0;
         this._paused = false;
         this._badge = new FaceBadge();
+        // the Fingerprint Icon badge appears only once GDM shows its
+        // fingerprint hint, which on the login screen can come after the face
+        // scan started: hand the scan over to it, or both icons overlap
+        faceBus().connectObject('display-added', () => {
+            if (!this._badge.actor.visible)
+                return;
+            this._badge.vanish();
+            // after the icon's own ready() (same call), so the face stays
+            GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+                if (faceBus().scanning)
+                    faceBus().emit('face', 'scanning');
+                return GLib.SOURCE_REMOVE;
+            });
+        }, this);
         this._light = new FaceLight();
         // the light went out by itself: the icon must know (it draws dark
         // ink on the white light)
@@ -748,6 +762,7 @@ class FaceController {
     }
 
     destroy() {
+        faceBus().disconnectObject(this);
         Main.screenShield?.disconnectObject(this);
         global.stage.disconnectObject(this);
         this._light.destroy();
