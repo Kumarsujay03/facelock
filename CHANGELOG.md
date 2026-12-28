@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.5.1
+
+- GNOME Shell no longer stays busy after the laptop wakes from sleep. The
+  extension's own face icon could show for a moment while the lock screen
+  came back; hiding it left its endless pulse running unseen, which kept
+  the shell at 70-95% of a CPU core until the next login. On the owner's
+  laptop, with a browser open after a sleep: 689-953 ms of CPU per second
+  before, 50-153 ms after.
+- With the Fingerprint Icon extension, a face scan that started before its
+  icon appeared is handed over to it, so the two icons no longer overlap
+  on the login screen.
+- Both changes are in the GNOME extension: log out and back in after
+  updating. Face matching, the service and the PAM module are unchanged.
+
 ## 1.5.0
 
 - Less memory while you work. facelockd held all its face models (~1.3 GB)
