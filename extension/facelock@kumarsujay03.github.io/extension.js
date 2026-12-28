@@ -345,6 +345,8 @@ class FaceBadge {
     }
 
     vanish() {
+        // or the endless pulse goes on unseen and keeps the shell busy
+        this._icon.remove_all_transitions();
         this.actor.remove_all_transitions();
         this.actor.opacity = 0;
         this.actor.hide();
